@@ -8,14 +8,9 @@ public sealed record ImportResult(int Inserted, int SkippedDuplicates);
 
 public sealed class PostgresImporter
 {
-    // Canonical schema supplied for the MCWD historian tables.
-    // The m3ph spelling is accepted as a compatibility alias because
-    // it appeared in the earlier pgAdmin screenshot, while the requested
-    // canonical/display name is m3p.
     private static readonly TargetColumnSpec[] TargetSchema =
     [
         new("ID", "bigint"),
-
         new("rec_Turbidity_NTU", "numeric"),
         new("rec_FreeChlorine_ppm", "numeric"),
         new("rec_AcidBase_pH", "numeric"),
@@ -38,6 +33,98 @@ public sealed class PostgresImporter
         new("rec_DATE", "text"),
         new("rec_TS", "timestamp without time zone")
     ];
+
+    public async Task<List<string>> GetAvailableDatabasesAsync(
+        string host,
+        int port,
+        string username,
+        string password,
+        string? preferredDatabase = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(host))
+            throw new ArgumentException("PostgreSQL host is required.");
+
+        if (string.IsNullOrWhiteSpace(username))
+            throw new ArgumentException("PostgreSQL username is required.");
+
+        // PostgreSQL always requires a database in the connection string.
+        // We try the currently selected/saved DB first when supplied, then
+        // the conventional maintenance databases.
+        var connectionCandidates = new List<string>();
+
+        if (!string.IsNullOrWhiteSpace(preferredDatabase))
+            connectionCandidates.Add(preferredDatabase.Trim());
+
+        connectionCandidates.Add("postgres");
+        connectionCandidates.Add("template1");
+
+        connectionCandidates =
+            connectionCandidates
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+        Exception? lastException = null;
+
+        foreach (string maintenanceDatabase in connectionCandidates)
+        {
+            try
+            {
+                var builder = new NpgsqlConnectionStringBuilder
+                {
+                    Host = host.Trim(),
+                    Port = port,
+                    Database = maintenanceDatabase,
+                    Username = username.Trim(),
+                    Password = password,
+                    Timeout = 5,
+                    CommandTimeout = 15,
+                    Pooling = true
+                };
+
+                await using var connection =
+                    new NpgsqlConnection(builder.ConnectionString);
+
+                await connection.OpenAsync(cancellationToken);
+
+                const string sql = """
+                    SELECT datname
+                    FROM pg_database
+                    WHERE datistemplate = false
+                      AND datallowconn = true
+                      AND has_database_privilege(
+                            current_user,
+                            datname,
+                            'CONNECT'
+                          )
+                    ORDER BY datname;
+                    """;
+
+                var databases = new List<string>();
+
+                await using var command =
+                    new NpgsqlCommand(sql, connection);
+
+                await using var reader =
+                    await command.ExecuteReaderAsync(cancellationToken);
+
+                while (await reader.ReadAsync(cancellationToken))
+                    databases.Add(reader.GetString(0));
+
+                return databases;
+            }
+            catch (Exception ex)
+            {
+                lastException = ex;
+            }
+        }
+
+        throw new InvalidOperationException(
+            "The PostgreSQL server was reached unsuccessfully for database " +
+            "discovery. Verify the host, port, username, password, firewall, " +
+            "and that the account can connect to at least one database.",
+            lastException);
+    }
 
     public async Task TestConnectionAsync(
         string connectionString,
@@ -88,7 +175,10 @@ public sealed class PostgresImporter
                 tableName,
                 cancellationToken);
 
-        await ValidateIdGenerationAsync(connection, tableName, cancellationToken);
+        await ValidateIdGenerationAsync(
+            connection,
+            tableName,
+            cancellationToken);
 
         static string Quote(string identifier) =>
             "\"" + identifier.Replace("\"", "\"\"") + "\"";
@@ -96,7 +186,8 @@ public sealed class PostgresImporter
         string Col(string canonicalName) =>
             Quote(mapped[canonicalName].ActualName);
 
-        string qualifiedTable = $"{Quote("public")}.{Quote(tableName)}";
+        string qualifiedTable =
+            $"{Quote("public")}.{Quote(tableName)}";
 
         string sql = $"""
             INSERT INTO {qualifiedTable}
@@ -148,8 +239,6 @@ public sealed class PostgresImporter
                 await using var command =
                     new NpgsqlCommand(sql, connection, transaction);
 
-                // Values are already rounded by EwonTxtParser, but rounding
-                // again here protects the database boundary.
                 command.Parameters.AddWithValue(
                     "turbidity",
                     Round2(record.Turbidity));
@@ -217,9 +306,13 @@ public sealed class PostgresImporter
     }
 
     private static decimal Round2(decimal value) =>
-        Math.Round(value, 2, MidpointRounding.AwayFromZero);
+        Math.Round(
+            value,
+            2,
+            MidpointRounding.AwayFromZero);
 
-    private static async Task<Dictionary<string, Dictionary<string, ColumnInfo>>>
+    private static async Task<
+        Dictionary<string, Dictionary<string, ColumnInfo>>>
         LoadPublicTableSchemasAsync(
             NpgsqlConnection connection,
             CancellationToken cancellationToken)
@@ -242,10 +335,14 @@ public sealed class PostgresImporter
             """;
 
         var result =
-            new Dictionary<string, Dictionary<string, ColumnInfo>>(
+            new Dictionary<
+                string,
+                Dictionary<string, ColumnInfo>>(
                 StringComparer.OrdinalIgnoreCase);
 
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var command =
+            new NpgsqlCommand(sql, connection);
+
         await using var reader =
             await command.ExecuteReaderAsync(cancellationToken);
 
@@ -255,13 +352,17 @@ public sealed class PostgresImporter
             string columnName = reader.GetString(1);
             string dataType = reader.GetString(2);
             string isNullable = reader.GetString(3);
+
             string? defaultValue =
-                reader.IsDBNull(4) ? null : reader.GetString(4);
+                reader.IsDBNull(4)
+                    ? null
+                    : reader.GetString(4);
+
             string isIdentity = reader.GetString(5);
 
             if (!result.TryGetValue(
-                tableName,
-                out Dictionary<string, ColumnInfo>? columns))
+                    tableName,
+                    out Dictionary<string, ColumnInfo>? columns))
             {
                 columns =
                     new Dictionary<string, ColumnInfo>(
@@ -287,8 +388,13 @@ public sealed class PostgresImporter
     {
         foreach (TargetColumnSpec spec in TargetSchema)
         {
-            if (!TryResolveColumn(columns, spec, out ColumnInfo? actual))
+            if (!TryResolveColumn(
+                    columns,
+                    spec,
+                    out ColumnInfo? actual))
+            {
                 return false;
+            }
 
             if (!actual.DataType.Equals(
                     spec.ExpectedDataType,
@@ -324,8 +430,12 @@ public sealed class PostgresImporter
             new Dictionary<string, ColumnInfo>(
                 StringComparer.OrdinalIgnoreCase);
 
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("table", tableName);
+        await using var command =
+            new NpgsqlCommand(sql, connection);
+
+        command.Parameters.AddWithValue(
+            "table",
+            tableName);
 
         await using var reader =
             await command.ExecuteReaderAsync(cancellationToken);
@@ -335,8 +445,12 @@ public sealed class PostgresImporter
             string name = reader.GetString(0);
             string dataType = reader.GetString(1);
             string isNullable = reader.GetString(2);
+
             string? defaultValue =
-                reader.IsDBNull(3) ? null : reader.GetString(3);
+                reader.IsDBNull(3)
+                    ? null
+                    : reader.GetString(3);
+
             string isIdentity = reader.GetString(4);
 
             columns[name] =
@@ -360,7 +474,10 @@ public sealed class PostgresImporter
 
         foreach (TargetColumnSpec spec in TargetSchema)
         {
-            if (!TryResolveColumn(columns, spec, out ColumnInfo? actual))
+            if (!TryResolveColumn(
+                    columns,
+                    spec,
+                    out ColumnInfo? actual))
             {
                 string acceptedNames =
                     string.Join(
@@ -396,13 +513,21 @@ public sealed class PostgresImporter
         TargetColumnSpec spec,
         out ColumnInfo? column)
     {
-        if (columns.TryGetValue(spec.CanonicalName, out column))
+        if (columns.TryGetValue(
+                spec.CanonicalName,
+                out column))
+        {
             return true;
+        }
 
         foreach (string alias in spec.Aliases)
         {
-            if (columns.TryGetValue(alias, out column))
+            if (columns.TryGetValue(
+                    alias,
+                    out column))
+            {
                 return true;
+            }
         }
 
         column = null;
@@ -427,8 +552,12 @@ public sealed class PostgresImporter
             LIMIT 1;
             """;
 
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("table", tableName);
+        await using var command =
+            new NpgsqlCommand(sql, connection);
+
+        command.Parameters.AddWithValue(
+            "table",
+            tableName);
 
         await using var reader =
             await command.ExecuteReaderAsync(cancellationToken);
@@ -436,17 +565,26 @@ public sealed class PostgresImporter
         if (!await reader.ReadAsync(cancellationToken))
         {
             throw new InvalidOperationException(
-                $"Table public.{tableName} does not contain the required ID column.");
+                $"Table public.{tableName} does not contain " +
+                "the required ID column.");
         }
 
         string isNullable = reader.GetString(1);
+
         string? defaultValue =
-            reader.IsDBNull(2) ? null : reader.GetString(2);
+            reader.IsDBNull(2)
+                ? null
+                : reader.GetString(2);
+
         string isIdentity = reader.GetString(3);
 
-        if (isNullable.Equals("NO", StringComparison.OrdinalIgnoreCase) &&
+        if (isNullable.Equals(
+                "NO",
+                StringComparison.OrdinalIgnoreCase) &&
             defaultValue is null &&
-            !isIdentity.Equals("YES", StringComparison.OrdinalIgnoreCase))
+            !isIdentity.Equals(
+                "YES",
+                StringComparison.OrdinalIgnoreCase))
         {
             throw new InvalidOperationException(
                 $"Table public.{tableName} has a required ID column, " +
@@ -463,7 +601,10 @@ public sealed class PostgresImporter
         public TargetColumnSpec(
             string canonicalName,
             string expectedDataType)
-            : this(canonicalName, expectedDataType, [])
+            : this(
+                canonicalName,
+                expectedDataType,
+                [])
         {
         }
     }
